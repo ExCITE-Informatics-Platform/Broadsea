@@ -1,0 +1,213 @@
+# Perseus Experimental Services Archive
+# These services are archived from the main docker-compose.yml
+# To use Perseus, add: --file compose/perseus-archive.yml --profile perseus
+# WARNING: Perseus is experimental and may have overlapping functionality with core OHDSI services
+
+version: '3.9'
+
+volumes:
+  perseus-shareddb:
+    name: perseus-shareddb
+  perseus-vocabularydb:
+    name: perseus-vocabularydb
+  perseus-solr:
+    name: perseus-solr
+
+services:
+
+  perseus-shareddb:
+    profiles: [ "perseus-shareddb", "perseus" ]
+    image: perseushub/shareddb:latest
+    platform: "linux/amd64"
+    container_name: perseus-shareddb
+    restart: unless-stopped
+    volumes:
+      - perseus-shareddb:/data/postgres
+
+  perseus-files-manager:
+    profiles: [ "perseus-files-manager", "perseus" ]
+    image: perseushub/files-manager:latest
+    platform: "linux/amd64"
+    container_name: perseus-files-manager
+    restart: unless-stopped
+    expose:
+      - "10500:10500"
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      SPRING_DATASOURCE_URL: jdbc:postgresql://perseus-shareddb:5432/shared
+    depends_on:
+      - perseus-shareddb
+
+  perseus-user:
+    profiles: [ "perseus-user", "perseus" ]
+    image: perseushub/user:latest
+    platform: linux/amd64
+    container_name: perseus-user
+    environment:
+      SMTP_SERVER: ${PERSEUS_SMTP_SERVER}
+      SMTP_PORT: ${PERSEUS_SMTP_PORT}
+      SMTP_EMAIL: ${PERSEUS_SMTP_EMAIL}
+      SMTP_USER: ${PERSEUS_SMTP_USER}
+      SMTP_PWD: ${PERSEUS_SMTP_PWD}
+      USER_ENV: Docker
+      TOKEN_SECRET_KEY: ${PERSEUS_TOKEN_SECRET_KEY}
+      EMAIL_SECRET_KEY: ${PERSEUS_EMAIL_SECRET_KEY}
+      SERVER_ADDRESS: ${BROADSEA_HOST}
+    volumes:
+      - ../perseus/user/config.py:/app/config.py
+    expose:
+      - "5001:5001"
+    labels:
+      - "traefik.enable=true"
+    depends_on:
+      - perseus-shareddb
+
+  perseus-backend:
+    profiles: [ "perseus-backend", "perseus" ]
+    image: perseushub/backend:latest
+    platform: linux/amd64
+    container_name: perseus-backend
+    environment:
+      PERSEUS_ENV: Docker
+    volumes:
+      - ../perseus/backend/config.py:/app/config.py
+    expose:
+      - "5004:5004"
+    depends_on:
+      - perseus-shareddb
+      - perseus-files-manager
+
+  perseus-frontend:
+    profiles: [ "perseus-frontend", "perseus" ]
+    image: ohdsi/perseus-frontend:0.2.0
+    platform: linux/amd64
+    container_name: perseus-frontend
+    expose:
+      - "4200:4200"
+    labels:
+      - "traefik.enable=true"
+
+  perseus-vocabularydb:
+    profiles: [ "perseus-vocabularydb", "perseus" ]
+    image: perseushub/vocabularydb:latest
+    platform: linux/amd64
+    container_name: perseus-vocabularydb
+    healthcheck:
+      test: [ "CMD", "pg_isready", "-q", "-d", "vocabulary", "-U", "admin" ]
+      timeout: 60s
+      interval: 30s
+      retries: 10
+    volumes:
+      - perseus-vocabularydb:/data/postgres
+      - ${PERSEUS_VOCAB_FILES_PATH}:/vocabulary
+    expose:
+      - "5431:5432"
+
+  perseus-cdm-builder:
+    profiles: [ "perseus-cdm-builder", "perseus" ]
+    image: perseushub/cdm-builder:latest
+    platform: linux/amd64
+    container_name: perseus-cdm-builder
+    expose:
+      - "9000:9000"
+    volumes:
+      - ../perseus/cdm-builder/appsettings.Docker.json:/app/appsettings.Docker.json
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Docker
+    depends_on:
+      - perseus-shareddb
+      - perseus-files-manager
+      - perseus-vocabularydb
+
+  perseus-solr:
+    profiles: [ "perseus-solr", "perseus" ]
+    image: perseushub/solr:latest
+    platform: linux/amd64
+    container_name: perseus-solr
+    expose:
+      - "8983:8983"
+    volumes:
+      - perseus-solr:/var/solr
+    depends_on:
+      - perseus-vocabularydb
+
+  perseus-athena:
+    profiles: [ "perseus-athena", "perseus" ]
+    image: perseushub/athena:latest
+    platform: linux/amd64
+    container_name: perseus-athena
+    environment:
+      ATHENA_ENV: Docker
+    volumes:
+      - ../perseus/athena/config.py:/app/config.py
+    expose:
+      - "5002:5002"
+    depends_on:
+      - perseus-solr
+
+
+  perseus-usagi:
+    profiles: [ "perseus-usagi", "perseus" ]
+    image: perseushub/usagi:latest
+    platform: linux/amd64
+    command: python /app/main.py
+    container_name: perseus-usagi
+    environment:
+      USAGI_ENV: Docker
+    volumes:
+      - ../perseus/usagi/config.py:/app/config.py
+    expose:
+      - "5003:5003"
+    depends_on:
+      - perseus-shareddb
+      - perseus-solr
+
+  perseus-r-serve:
+    profiles: [ "perseus-r-serve", "perseus" ]
+    image: perseushub/r-serve:latest
+    platform: linux/amd64
+    container_name: perseus-r-serve
+    expose:
+      - "6311:6311"
+    depends_on:
+      - perseus-shareddb
+
+  perseus-data-quality-dashboard:
+    profiles: [ "perseus-dqd", "perseus" ]
+    image: perseushub/data-quality-dashboard:latest
+    platform: linux/amd64
+    container_name: perseus-data-quality-dashboard
+    expose:
+      - "8001:8001"
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      SPRING_DATASOURCE_URL: jdbc:postgresql://perseus-shareddb:5432/shared
+      FILES_MANAGER_URL: http://perseus-files-manager:10500/files-manager
+    depends_on:
+      - perseus-shareddb
+      - perseus-files-manager
+      - perseus-r-serve
+
+  perseus-swagger:
+    profiles: [ "perseus-swagger", "perseus" ]
+    image: perseushub/swagger:latest
+    platform: linux/amd64
+    container_name: perseus-swagger
+    expose:
+      - 8080:8080
+
+  perseus-white-rabbit:
+    profiles: [ "perseus-white-rabbit", "perseus" ]
+    image: ohdsi/perseus-white-rabbit:latest
+    platform: "linux/amd64"
+    container_name: perseus-white-rabbit
+    restart: unless-stopped
+    expose:
+      - "8000:8000"
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      SPRING_DATASOURCE_URL: jdbc:postgresql://perseus-shareddb:5432/shared
+      files-manager-url: "http://perseus-files-manager:10500/files-manager"
+    depends_on:
+      - perseus-shareddb
+      - perseus-files-manager

@@ -1,0 +1,364 @@
+version: '3.9'
+
+volumes:
+  atlasdb-postgres-data:
+    name: atlasdb-postgres-data
+  rstudio-home-data:
+    name: rstudio-home-data
+  rstudio-tmp-data:
+    name: rstudio-tmp-data
+  jdbc-drivers-data:
+    name: jdbc-drivers-data
+  cdm-postprocessing-data:
+    name: cdm-postprocessing-data
+  pgadmin-data:
+    name: pgadmin-data
+
+services:
+  
+  traefik:
+    image: docker.io/library/traefik:v2.11.2
+    container_name: traefik
+    restart: unless-stopped
+    ipc: none
+    read_only: true
+    environment:
+      BROADSEA_HOST: ${BROADSEA_HOST}
+    labels:
+     - "traefik.enable=true"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./traefik/traefik_${HTTP_TYPE}.yml:/etc/traefik/traefik.yml:ro
+      - ./traefik/tls_${HTTP_TYPE}.yml:/etc/traefik/dynamic/tls.yml:ro
+      - ./traefik/routers.yml:/etc/traefik/dynamic/routers.yml:ro
+      - ${BROADSEA_CERTS_FOLDER}:/etc/certs:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
+  broadsea-content:
+    profiles: [ "default", "content" ]
+    container_name: broadsea-content
+    platform: "linux/amd64"
+    build:
+      context: ./content
+      args:
+        CONTENT_TITLE: ${CONTENT_TITLE}
+        CONTENT_ARES_DISPLAY: ${CONTENT_ARES_DISPLAY}
+        CONTENT_ATLAS_DISPLAY: ${CONTENT_ATLAS_DISPLAY}
+        CONTENT_HADES_DISPLAY: ${CONTENT_HADES_DISPLAY}
+        CONTENT_PERSEUS_DISPLAY: ${CONTENT_PERSEUS_DISPLAY}
+        CONTENT_OPENSHINYSERVER_DISPLAY: ${CONTENT_OPENSHINYSERVER_DISPLAY}
+        CONTENT_POSITCONNECT_DISPLAY: ${CONTENT_POSITCONNECT_DISPLAY}
+    restart: unless-stopped
+    labels:
+      - "traefik.enable=true"
+
+  broadsea-hades:
+    profiles: [ "default", "hades" ]
+    container_name: broadsea-hades
+    image: ohdsi/broadsea-hades:4.2.1
+    platform: "linux/amd64"
+    secrets:
+      - HADES_PASSWORD
+    environment:
+      USER: ${HADES_USER}
+    volumes:
+      - rstudio-home-data:/home
+      - rstudio-tmp-data:/tmp
+      - ./hades/00_set_secrets:/etc/cont-init.d/00_set_secrets
+    labels:
+      - "traefik.enable=true"
+
+  # WebAPI and Atlas services based on the standard Docker Hub images -------------
+  ohdsi-webapi-from-image:
+    profiles: [ "default", "webapi-from-image" ]
+    image: docker.io/ohdsi/webapi:latest
+    extends: 
+      file: "./compose/ohdsi-webapi.yml"
+      service: ohdsi-webapi
+
+  ohdsi-atlas-from-image:
+    profiles: [ "default", "atlas-from-image" ]
+    image: docker.io/ohdsi/atlas:latest
+    extends: 
+      file: "./compose/ohdsi-atlas.yml"
+      service: ohdsi-atlas
+
+  # WebAPI and Atlas services based on git repo (for developers) -------------
+  ohdsi-webapi-from-git:
+    profiles: [ "webapi-from-git" ]
+    build: 
+      context: ${WEBAPI_GITHUB_URL}
+      args:
+        MAVEN_PARAMS: -DskipTests=true -DskipUnitTests=true
+        MAVEN_PROFILE: ${WEBAPI_MAVEN_PROFILE}
+    extends: 
+      file: "./compose/ohdsi-webapi.yml"
+      service: ohdsi-webapi
+
+  ohdsi-atlas-from-git:
+    profiles: [ "atlas-from-git" ]
+    build: ${ATLAS_GITHUB_URL}
+    extends: 
+      file: "./compose/ohdsi-atlas.yml"
+      service: ohdsi-atlas
+
+  # -----------------------------------------------------------------
+
+  broadsea-atlasdb:
+    profiles: [ "default", "atlasdb" ]
+    image: ohdsi/broadsea-atlasdb:2.1.0-secret
+    container_name: broadsea-atlasdb
+    platform: linux/amd64
+    restart: unless-stopped
+    cpus: 2
+    mem_limit: "2G"
+    environment:
+      POSTGRES_PASSWORD: mypass
+    ports:
+      - "5432:5432"
+    volumes:
+      - atlasdb-postgres-data:/var/lib/postgresql/data
+      - ./atlasdb/100_populate_source_source_daimon.sql:/docker-entrypoint-initdb.d/100_populate_source_source_daimon.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  broadsea-solr-vocab:
+    profiles: [ "solr-vocab-no-import", "solr-vocab-with-import" ]
+    container_name: solr-vocab
+    restart: unless-stopped
+    image: solr:8.11.1
+    secrets:
+      - SOLR_VOCAB_JDBC_PASSWORD
+    environment: 
+      SOLR_VOCAB_VERSION: ${SOLR_VOCAB_VERSION}
+      SOLR_VOCAB_JDBC_DRIVER_PATH: ${SOLR_VOCAB_JDBC_DRIVER_PATH}
+      SOLR_VOCAB_JDBC_URL: ${SOLR_VOCAB_JDBC_URL}
+      SOLR_VOCAB_JDBC_USER: ${SOLR_VOCAB_JDBC_USER}
+    volumes:
+      - ${SOLR_VOCAB_JDBC_FILE_PATH}:/opt/solr-8.11.1/server/lib/solr_jdbc_driver.jar:ro
+      - ./solr:/tmp/solr_config:ro
+      - ./solr/docker-entrypoint.sh:/entrypoint.sh
+    entrypoint: ["/bin/sh", "/entrypoint.sh"]
+    labels:
+      - "traefik.enable=true"
+    healthcheck:
+      test: curl --fail ${SOLR_VOCAB_ENDPOINT} || exit 1
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  broadsea-solr-vocab-run-import:
+    profiles: [ "solr-vocab-with-import" ]
+    container_name: solr-vocab-run-import
+    image: curlimages/curl
+    depends_on:
+      broadsea-solr-vocab:
+        condition: service_healthy
+    command: curl -d "vocab_database_schema=${SOLR_VOCAB_DATABASE_SCHEMA}" -X POST ${SOLR_VOCAB_ENDPOINT}/${SOLR_VOCAB_VERSION}/dataimport?command=full-import&entity=concept
+
+  broadsea-ares:
+    profiles: [ "ares" ]
+    container_name: broadsea-ares
+    restart: unless-stopped
+    build:
+      context: https://github.com/OHDSI/Ares.git
+    volumes:
+      - ${ARES_DATA_FOLDER}:/usr/share/nginx/html/ares/data:ro
+    labels:
+      - "traefik.enable=true"
+
+
+  broadsea-omop-vocab-load:
+    profiles: [ "omop-vocab-pg-load" ]
+    container_name: omop-vocab-load
+    extends:
+      file: "./compose/postgres-load.yml"
+      service: broadsea-postgres-load
+    secrets:
+      - VOCAB_PG_PASSWORD
+      - UMLS_API_KEY
+    environment:
+      VOCAB_PG_HOST: ${VOCAB_PG_HOST}
+      VOCAB_PG_DATABASE: ${VOCAB_PG_DATABASE}
+      VOCAB_PG_SCHEMA: ${VOCAB_PG_SCHEMA}
+      VOCAB_PG_USER: ${VOCAB_PG_USER}
+    volumes:
+      - ./omop_vocab/scripts:/tmp/scripts
+      - ${VOCAB_PG_FILES_PATH}:/tmp/files
+    entrypoint: ["sh", "/tmp/scripts/load_omop_vocab.sh" ]
+
+
+# CDM Post-Processing ---------------
+
+  broadsea-run-achilles:
+    profiles: [ "cdm-postprocessing", "achilles" ]
+    build: 
+      context: ./achilles
+      secrets:
+        - GITHUB_PAT
+    platform: "linux/amd64"
+    container_name: broadsea-run-achilles
+    secrets:
+      - CDM_CONNECTIONDETAILS_PASSWORD
+    volumes:
+      - jdbc-drivers-data:/jdbc
+      - cdm-postprocessing-data:/postprocessing
+      - ./postprocessing/init.R:/postprocessing/init.R
+      - ./achilles/run_achilles.R:/postprocessing/achilles/scripts/${CDM_DATABASE_SCHEMA}.R
+    environment:
+      CDM_CONNECTIONDETAILS_DBMS: ${CDM_CONNECTIONDETAILS_DBMS}
+      CDM_CONNECTIONDETAILS_USER: ${CDM_CONNECTIONDETAILS_USER}
+      CDM_CONNECTIONDETAILS_SERVER: ${CDM_CONNECTIONDETAILS_SERVER}
+      CDM_CONNECTIONDETAILS_PORT: ${CDM_CONNECTIONDETAILS_PORT}
+      CDM_CONNECTIONDETAILS_EXTRA_SETTINGS: ${CDM_CONNECTIONDETAILS_EXTRA_SETTINGS}
+      CDM_VERSION: ${CDM_VERSION}
+      CDM_SOURCE_NAME: ${CDM_SOURCE_NAME}
+      CDM_DATABASE_SCHEMA: ${CDM_DATABASE_SCHEMA}
+      RESULTS_DATABASE_SCHEMA: ${RESULTS_DATABASE_SCHEMA}
+      SCRATCH_DATABASE_SCHEMA: ${SCRATCH_DATABASE_SCHEMA}
+      VOCAB_DATABASE_SCHEMA: ${VOCAB_DATABASE_SCHEMA}
+      TEMP_EMULATION_SCHEMA: ${TEMP_EMULATION_SCHEMA}
+
+      ACHILLES_ANALYSIS_IDS: ${ACHILLES_ANALYSIS_IDS}
+      ACHILLES_CREATE_TABLE: ${ACHILLES_CREATE_TABLE}
+      ACHILLES_SMALL_CELL_COUNT: ${ACHILLES_SMALL_CELL_COUNT}
+      ACHILLES_CREATE_INDICES: ${ACHILLES_CREATE_INDICES}
+      ACHILLES_NUM_THREADS: ${ACHILLES_NUM_THREADS}
+      ACHILLES_TEMP_ACHILLES_PREFIX: ${ACHILLES_TEMP_ACHILLES_PREFIX}
+      ACHILLES_DROP_SCRATCH_TABLES: ${ACHILLES_DROP_SCRATCH_TABLES}
+      ACHILLES_VERBOSE_MODE: ${ACHILLES_VERBOSE_MODE}
+      ACHILLES_OPTIMIZE_ATLAS_CACHE: ${ACHILLES_OPTIMIZE_ATLAS_CACHE}
+      ACHILLES_DEFAULT_ANALYSES_ONLY: ${ACHILLES_DEFAULT_ANALYSES_ONLY}
+      ACHILLES_UPDATE_GIVEN_ANALYSES_ONLY: ${ACHILLES_UPDATE_GIVEN_ANALYSES_ONLY}
+      ACHILLES_EXCLUDE_ANALYSIS_IDS: ${ACHILLES_EXCLUDE_ANALYSIS_IDS}
+      ACHILLES_SQL_ONLY: ${ACHILLES_SQL_ONLY}
+    entrypoint: ["Rscript", "/postprocessing/achilles/scripts/${CDM_DATABASE_SCHEMA}.R" ]
+
+  broadsea-run-dqd:
+    profiles: [ "cdm-postprocessing", "dqd" ]
+    build: 
+      context: ./dqd
+      secrets:
+        - GITHUB_PAT
+    platform: "linux/amd64"
+    container_name: broadsea-run-dqd
+    secrets:
+      - CDM_CONNECTIONDETAILS_PASSWORD
+    volumes:
+      - jdbc-drivers-data:/jdbc
+      - cdm-postprocessing-data:/postprocessing
+      - ./postprocessing/init.R:/postprocessing/init.R
+      - ./dqd/run_dqd.R:/postprocessing/dqd/scripts/${CDM_DATABASE_SCHEMA}.R
+    environment:
+      CDM_CONNECTIONDETAILS_DBMS: ${CDM_CONNECTIONDETAILS_DBMS}
+      CDM_CONNECTIONDETAILS_USER: ${CDM_CONNECTIONDETAILS_USER}
+      CDM_CONNECTIONDETAILS_SERVER: ${CDM_CONNECTIONDETAILS_SERVER}
+      CDM_CONNECTIONDETAILS_PORT: ${CDM_CONNECTIONDETAILS_PORT}
+      CDM_CONNECTIONDETAILS_EXTRA_SETTINGS: ${CDM_CONNECTIONDETAILS_EXTRA_SETTINGS}
+      CDM_VERSION: ${CDM_VERSION}
+      CDM_SOURCE_NAME: ${CDM_SOURCE_NAME}
+      CDM_DATABASE_SCHEMA: ${CDM_DATABASE_SCHEMA}
+      RESULTS_DATABASE_SCHEMA: ${RESULTS_DATABASE_SCHEMA}
+      VOCAB_DATABASE_SCHEMA: ${VOCAB_DATABASE_SCHEMA}
+
+      DQD_NUM_THREADS: ${DQD_NUM_THREADS}
+      DQD_SQL_ONLY: ${DQD_SQL_ONLY}
+      DQD_SQL_ONLY_UNION_COUNT: ${DQD_SQL_ONLY_UNION_COUNT}
+      DQD_SQL_ONLY_INCREMENTAL_INSERT: ${DQD_SQL_ONLY_INCREMENTAL_INSERT}
+      DQD_VERBOSE_MODE: ${DQD_VERBOSE_MODE}
+      DQD_WRITE_TO_TABLE: ${DQD_WRITE_TO_TABLE}
+      DQD_WRITE_TABLE_NAME: ${DQD_WRITE_TABLE_NAME}
+      DQD_WRITE_TO_CSV: ${DQD_WRITE_TO_CSV}
+      DQD_CSV_FILE: ${DQD_CSV_FILE}
+      DQD_CHECK_LEVELS: ${DQD_CHECK_LEVELS}
+      DQD_CHECK_NAMES: ${DQD_CHECK_NAMES}
+      DQD_COHORT_DEFINITION_ID: ${DQD_COHORT_DEFINITION_ID}
+      DQD_COHORT_DATABASE_SCHEMA: ${DQD_COHORT_DATABASE_SCHEMA}
+      DQD_COHORT_TABLE_NAME: ${DQD_COHORT_TABLE_NAME}
+      DQD_TABLES_TO_EXCLUDE: ${DQD_TABLES_TO_EXCLUDE}
+      DQD_TABLE_CHECK_THRESHOLD_LOC: ${DQD_TABLE_CHECK_THRESHOLD_LOC}
+      DQD_FIELD_CHECK_THRESHOLD_LOC: ${DQD_FIELD_CHECK_THRESHOLD_LOC}
+      DQD_CONCEPT_CHECK_THRESHOLD_LOC: ${DQD_CONCEPT_CHECK_THRESHOLD_LOC}
+    entrypoint: ["Rscript", "/postprocessing/dqd/scripts/${CDM_DATABASE_SCHEMA}.R" ]
+
+  broadsea-run-aresindexer-only:
+    profiles: [ "aresindexer" ]
+    extends: 
+      file: "./compose/aresindexer.yml"
+      service: broadsea-run-aresindexer
+
+  broadsea-run-aresindexer-after:
+    profiles: [ "cdm-postprocessing" ]
+    extends: 
+      file: "./compose/aresindexer.yml"
+      service: broadsea-run-aresindexer
+    depends_on:
+      broadsea-run-achilles:
+        condition: service_completed_successfully
+      broadsea-run-dqd:
+        condition: service_completed_successfully
+
+  # Database Management and Administration ---------------
+
+  broadsea-pgadmin4:
+    profiles: [ "pgadmin4" ]
+    user: "5050:5050"
+    image: dpage/pgadmin4:8.5
+    platform: ${DOCKER_ARCH}
+    secrets:
+      - PGADMIN_DEFAULT_PASSWORD
+    restart: unless-stopped
+    container_name: broadsea-pgadmin4
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_ADMIN_USER}
+      PGADMIN_DEFAULT_PASSWORD_FILE: /run/secrets/PGADMIN_DEFAULT_PASSWORD
+      SCRIPT_NAME: /pgadmin4
+    volumes:
+      - pgadmin-data:/var/lib/pgadmin
+    labels:
+      - "traefik.enable=true"
+
+
+secrets:
+  GITHUB_PAT:
+    file: ${GITHUB_PAT_SECRET_FILE}
+  WEBAPI_DATASOURCE_PASSWORD:
+    file: ${WEBAPI_DATASOURCE_PASSWORD_FILE}
+  SECURITY_LDAP_SYSTEM_PASSWORD:
+    file: ${SECURITY_LDAP_SYSTEM_PASSWORD_FILE}
+  SECURITY_DB_DATASOURCE_PASSWORD:
+    file: ${SECURITY_DB_DATASOURCE_PASSWORD_FILE}
+  SECURITY_AD_SYSTEM_PASSWORD:
+    file: ${SECURITY_AD_SYSTEM_PASSWORD_FILE}
+  SECURITY_OAUTH_GOOGLE_APISECRET:
+    file: ${SECURITY_OAUTH_GOOGLE_APISECRET_FILE}
+  SECURITY_OAUTH_FACEBOOK_APISECRET:
+    file: ${SECURITY_OAUTH_FACEBOOK_APISECRET_FILE}
+  SECURITY_OAUTH_GITHUB_APISECRET:
+    file: ${SECURITY_OAUTH_GITHUB_APISECRET_FILE}
+  SECURITY_SAML_KEYMANAGER_STOREPASSWORD:
+    file: ${SECURITY_SAML_KEYMANAGER_STOREPASSWORD_FILE}
+  SECURITY_SAML_KEYMANAGER_PASSWORDS_ARACHNENETWORK:
+    file: ${SECURITY_SAML_KEYMANAGER_PASSWORDS_ARACHNENETWORK_FILE}
+  HADES_PASSWORD:
+    file: ${HADES_PASSWORD_FILE}
+  SOLR_VOCAB_JDBC_PASSWORD:
+    file: ${SOLR_VOCAB_JDBC_PASSWORD_FILE}
+  VOCAB_PG_PASSWORD:
+    file: ${VOCAB_PG_PASSWORD_FILE}
+  UMLS_API_KEY:
+    file: ${UMLS_API_KEY_FILE}
+  CDM_CONNECTIONDETAILS_PASSWORD:
+    file: ${CDM_CONNECTIONDETAILS_PASSWORD_FILE}
+  WEBAPI_CDM_SNOWFLAKE_PRIVATE_KEY:
+    file: ${WEBAPI_CDM_SNOWFLAKE_PRIVATE_KEY_FILE}
+  PGADMIN_DEFAULT_PASSWORD:
+    file: ${PGADMIN_DEFAULT_PASSWORD_FILE}
+
+
+  

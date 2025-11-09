@@ -1,0 +1,22 @@
+.DS_Store
+omop_vocab/files
+
+# Environment files with secrets
+.env
+.env.*
+!.env.example
+.env_local
+*.lic
+phoebe/concept_recommended.csv
+phoebe/__MACOSX
+atlas/add_cdm
+.Rproj.user
+strategus/
+
+# Claude Code documentation (project-specific, not for version control)
+CLAUDE.md
+**/CLAUDE.md
+claudedocs/
+.claude/
+.serena/
+.claude_old
